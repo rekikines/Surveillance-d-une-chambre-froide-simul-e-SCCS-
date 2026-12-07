@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.C.C.S. — Tableau de bord</title>
+<style>
+  :root { --bg:#EEF3EC; --ink:#1F2A26; --forest:#2D5A46; --amber:#3E9B6B; --red:#9B3B2B; --line:#CFE0D3; --card:#FFFFFF; --muted:#5B6560; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:"Segoe UI",Calibri,Arial,sans-serif; }
+  header { background:var(--ink); color:#fff; padding:18px 28px; display:flex; flex-wrap:wrap; gap:14px; align-items:center; justify-content:space-between; }
+  header h1 { margin:0; font-size:20px; letter-spacing:.5px; } header h1 span { color:#8FD3A8; }
+  .conn { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .conn input { padding:7px 10px; border:1px solid #4a5550; background:#2a3632; color:#fff; border-radius:6px; width:330px; max-width:90vw; }
+  .conn button { padding:7px 14px; border:0; border-radius:6px; background:#8FD3A8; color:var(--ink); font-weight:600; cursor:pointer; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:#777; margin-right:6px; } .dot.on { background:#5BBE8A; }
+  main { max-width:1000px; margin:0 auto; padding:22px; display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; }
+  .card h2 { margin:0 0 8px; font-size:12px; text-transform:uppercase; letter-spacing:1px; color:var(--muted); }
+  .big { font-size:54px; font-weight:700; line-height:1; } .big small { font-size:22px; color:var(--muted); font-weight:500; }
+  .pill { display:inline-block; padding:6px 14px; border-radius:20px; font-weight:700; font-size:18px; }
+  .NORMAL { background:#D6EBDC; color:#2D5A46; } .COOLING,.DOOR_OPEN { background:#E3F0C4; color:#4F6B1A; } .ALARM { background:#EBCBC3; color:#9B3B2B; } .WAIT { background:#E1EAE3; color:var(--muted); }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; } .kv b { display:block; font-size:22px; } .kv span { font-size:12px; color:var(--muted); }
+  .wide { grid-column:1/-1; } canvas { width:100%; height:200px; display:block; }
+  ul { list-style:none; margin:0; padding:0; max-height:220px; overflow:auto; } li { padding:7px 0; border-bottom:1px solid var(--line); font-size:14px; } li time { color:var(--muted); margin-right:8px; font-variant-numeric:tabular-nums; }
+  footer { text-align:center; color:var(--muted); font-size:12px; padding:0 0 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>S.C.C.S.</span> · Tableau de bord MQTT</h1>
+  <div class="conn">
+    <input id="base" value="enetcom/2gii/sccs/rekik" title="Doit être identique à MQTT_TOPIC_BASE dans config.h">
+    <button id="go">Se connecter</button>
+    <span><i class="dot" id="dBroker"></i>Broker</span>
+    <span><i class="dot" id="dEsp"></i>ESP32</span>
+  </div>
+</header>
+<main>
+  <section class="card"><h2>Température de stockage</h2><div class="big" id="t">--<small> °C</small></div></section>
+  <section class="card"><h2>État du système</h2><span class="pill WAIT" id="state">EN ATTENTE</span><p id="cause" style="color:var(--muted)">En attente de données de l’ESP32…</p></section>
+  <section class="card"><h2>Mesures</h2>
+    <div class="grid2">
+      <div class="kv"><b id="ta">--</b><span>Ambiante (°C)</span></div><div class="kv"><b id="h">--</b><span>Humidité (%)</span></div>
+      <div class="kv"><b id="door">--</b><span>Porte</span></div><div class="kv"><b id="cool">--</b><span>Compresseur simulé</span></div>
+      <div class="kv"><b id="gas">--</b><span>Gaz estimé (MQ-2, ppm)</span></div><div class="kv"><b id="light">--</b><span>Lumière (LDR, 0–4095)</span></div>
+      <div class="kv"><b id="ack">--</b><span>Alarme acquittée par</span></div><div class="kv"><b id="up">--</b><span>Fonctionnement (s)</span></div>
+    </div></section>
+  <section class="card wide"><h2>Température (dernières mesures) — seuils 6 °C et 8 °C</h2><canvas id="chart" width="900" height="200"></canvas></section>
+  <section class="card wide"><h2>Connexion</h2><p id="diag" style="margin:0;color:var(--muted)">Cliquez sur « Se connecter ».</p></section>
+  <section class="card wide"><h2>Événements</h2><ul id="events"><li>Aucun événement pour l’instant.</li></ul></section>
+</main>
+<footer></footer>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let client = null, series = [], msgCount = 0, lastMsg = 0, base = "";
+try { const s = localStorage.getItem("sccs_topic"); if (s) $("base").value = s; } catch (e) {}
+
+function setText(id, v) { $(id).textContent = (v === null || v === undefined) ? "--" : v; }
+function draw() {
+  const c = $("chart"), g = c.getContext("2d"), W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  const lo = -2, hi = 12, y = v => H - 20 - (v - lo) / (hi - lo) * (H - 40);
+  g.font = "12px sans-serif"; g.lineWidth = 1;
+  [[6, "#6B9A2F"], [8, "#9B3B2B"]].forEach(([v, col]) => { g.strokeStyle = col; g.setLineDash([6, 4]); g.beginPath(); g.moveTo(40, y(v)); g.lineTo(W, y(v)); g.stroke(); g.fillStyle = col; g.fillText(v + " °C", 4, y(v) + 4); });
+  g.setLineDash([]);
+  if (series.length < 2) return;
+  g.strokeStyle = "#2D5A46"; g.lineWidth = 2.5; g.beginPath();
+  series.forEach((v, i) => { const x = 40 + i * (W - 50) / 59, yy = y(Math.max(lo, Math.min(hi, v))); i ? g.lineTo(x, yy) : g.moveTo(x, yy); });
+  g.stroke();
+}
+function addEvent(txt) {
+  const ul = $("events"); if (ul.firstChild && ul.firstChild.textContent.startsWith("Aucun")) ul.innerHTML = "";
+  const li = document.createElement("li"), t = document.createElement("time");
+  t.textContent = new Date().toLocaleTimeString("fr-FR"); li.appendChild(t); li.appendChild(document.createTextNode(txt)); ul.prepend(li);
+}
+function onStatus(d) {
+  setText("t", d.t === null ? "--" : d.t.toFixed(1)); $("t").innerHTML = (d.t === null ? "--" : d.t.toFixed(1)) + "<small> °C</small>";
+  const p = $("state"); p.textContent = d.state; p.className = "pill " + d.state;
+  $("cause").textContent = d.cause !== "-" ? "Cause : " + d.cause : (d.state === "NORMAL" ? "Tout est normal." : "");
+  setText("ta", d.ta); setText("h", d.h); setText("gas", d.gas); setText("light", d.light);
+  $("door").textContent = d.door ? "OUVERTE (" + d.doorSec + " s)" : "fermée";
+  $("cool").textContent = d.cool ? "ACTIF" : "arrêté";
+  $("ack").textContent = d.ack ? d.by : "non"; setText("up", d.up);
+  if (d.t !== null) { series.push(d.t); if (series.length > 60) series.shift(); draw(); }
+}
+/** Affiche l'état de la liaison : sujet écouté, nombre de messages reçus, ancienneté du dernier. */
+function showDiag() {
+  if (!client) return;
+  const age = lastMsg ? Math.round((Date.now() - lastMsg) / 1000) + " s" : "aucun message";
+  $("diag").textContent = "Sujet écouté : " + base + "/status  ·  messages reçus : " + msgCount + "  ·  dernier : " + age +
+    (msgCount === 0 ? "  →  vérifiez que ce sujet est identique à MQTT_TOPIC_BASE dans config.h (la console doit afficher « sujet = … »)." : "");
+}
+setInterval(showDiag, 1000);
+function connect() {
+  base = $("base").value.trim(); msgCount = 0; lastMsg = 0;
+  try { localStorage.setItem("sccs_topic", base); } catch (e) {}
+  if (client) client.end(true);
+  series = []; draw();
+  client = mqtt.connect("wss://broker.hivemq.com:8884/mqtt", { reconnectPeriod: 3000, clientId: "sccs-dash-" + Math.random().toString(16).slice(2) });
+  client.on("connect", () => { $("dBroker").classList.add("on"); client.subscribe([base + "/status", base + "/event", base + "/online"]); });
+  client.on("close", () => { $("dBroker").classList.remove("on"); });
+  client.on("message", (topic, payload) => {
+    const msg = payload.toString();
+    msgCount++; lastMsg = Date.now();
+    if (topic.endsWith("/online")) { $("dEsp").classList.toggle("on", msg === "online"); return; }
+    let d; try { d = JSON.parse(msg); } catch (e) { return; }
+    if (topic.endsWith("/status")) { $("dEsp").classList.add("on"); onStatus(d); }
+    else if (topic.endsWith("/event")) addEvent(d.event + " — " + d.detail);
+  });
+}
+$("go").addEventListener("click", connect);
+draw();
+</script>
+</body>
+</html>
